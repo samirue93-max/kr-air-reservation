@@ -278,12 +278,18 @@ def attach_matrix_capture(page) -> tuple[dict, object]:
     captured: dict = {}
 
     async def on_resp(resp):
-        if MATRIX_API in resp.url:
-            captured["status"] = resp.status
+        if MATRIX_API not in resp.url:
+            return
+        status = resp.status
+        try:
+            body = await resp.json()
+        except Exception:
             try:
-                captured["body"] = await resp.json()
+                body = {"raw": (await resp.text())[:300]}
             except Exception:
-                captured["body"] = {"raw": (await resp.text())[:300]}
+                body = {}
+        captured["body"] = body
+        captured["status"] = status
 
     page.on("response", on_resp)
     return captured, on_resp

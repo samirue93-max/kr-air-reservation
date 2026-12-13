@@ -358,7 +358,6 @@ async def run(args):
     abort_event = asyncio.Event()
 
     async def run_batch(b_idx: int, batch: list[str]):
-        await asyncio.sleep((b_idx - 1) * 2.0)
         if abort_event.is_set():
             return
         batch_labels = [CITY_NAMES.get(c, c) for c in batch]
@@ -470,7 +469,10 @@ async def run(args):
             except Exception as e:
                 log_line(f"[BATCH {b_idx} ERROR] {e}", log_path)
 
-    await asyncio.gather(*(run_batch(i, b) for i, b in enumerate(batches, start=1)), return_exceptions=True)
+    for i, b in enumerate(batches, start=1):
+        if abort_event.is_set():
+            break
+        await run_batch(i, b)
 
     if args.out:
         log_line(f"[SAVED] {args.out}", log_path)

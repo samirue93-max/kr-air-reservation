@@ -325,7 +325,7 @@ async def run(args):
     start_date = datetime.strptime(args.date, "%Y-%m-%d").date()
     today = date.today()
     hidden = args.hidden
-    travelers = DEFAULT_TRAVELERS[: args.pax]
+    travelers = DEFAULT_TRAVELERS
 
     log_path = Path(args.log) if args.log else None
     if log_path:
@@ -513,7 +513,6 @@ if __name__ == "__main__":
     ap.add_argument("--step-days", type=int, default=30, help="Days to step backward per iteration")
     ap.add_argument("--max-steps", type=int, default=9, help="Max iterations per city")
     ap.add_argument("--batch-size", type=int, default=5, help="Refresh Akamai session every N cities")
-    ap.add_argument("--pax", type=int, default=2, choices=[1, 2], help="Passengers (1=JUNG, 2=JUNG+HEO)")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "ka_nearby_results.json"))
     ap.add_argument("--log", default=str(LOG_FILE))
     ap.add_argument("--hidden", action="store_true", help="Hide browser window off-screen")

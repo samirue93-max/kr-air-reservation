@@ -394,7 +394,15 @@ async def run(args):
                             "steps": [],
                         }
                         out_data["cities"][city] = city_res
-                        tabs.append({"city": city, "label": label, "page": page, "done": False, "res": city_res})
+                        tabs.append({
+                            "city": city,
+                            "label": label,
+                            "page": page,
+                            "done": False,
+                            "res": city_res,
+                            "captured": None,
+                            "handler": None,
+                        })
                     log_line(f"[2/5] 탭 {len(tabs)}개 준비 완료", log_path)
 
                     # 3. 10개 도시 검색 클릭 직전까지 진행
@@ -429,52 +437,66 @@ async def run(args):
                             item["done"] = True
                         save_results()
 
-                    async def run_round(active_tabs: list[dict], step: int, cur: date, pick_date: bool, expect_nav: bool):
-                        # Pass 1: trigger 항공편 검색 across all active tabs with zero post-click wait
-                        pending = []
-                        try:
-                            for item in active_tabs:
+                    anchors = [start_date]
+                    for step in range(2, args.max_steps + 1):
+                        nxt = max(today, start_date - timedelta(days=args.step_days * (step - 1)))
+                        if nxt == anchors[-1]:
+                            break
+                        anchors.append(nxt)
+                    total_steps = len(anchors)
+
+                    try:
+                        # 4. 탭 10개 순회하며 1회차 검색 연속 클릭
+                        log_line(f"[4/5] 탭 {len(tabs)}개 순회 1회차 검색 연속 클릭 시작", log_path)
+                        for item in tabs:
+                            page = item["page"]
+                            await page.bring_to_front()
+                            captured, handler = attach_matrix_capture(page)
+                            item["captured"], item["handler"] = captured, handler
+                            await page.get_by_role("button", name="항공편 검색").first.click()
+                            await page.wait_for_timeout(50)
+
+                        # 5. 단일 루프: 직전 결과 수집 + 미발견 시 즉시 다음 달(-step_days) 검색 클릭
+                        log_line(
+                            f"[5/5] 단일 루프 수집+다음달(-{args.step_days}일) 조회 시작 (1~{total_steps}회차)",
+                            log_path,
+                        )
+                        for step_idx, cur in enumerate(anchors, start=1):
+                            next_cur = anchors[step_idx] if step_idx < total_steps else None
+                            active = [t for t in tabs if not t["done"] and t["handler"] is not None]
+                            if not active:
+                                log_line("[5/5] 모든 도시 프레스티지 발견 완료, 조기 종료", log_path)
+                                break
+
+                            for item in active:
                                 page = item["page"]
                                 await page.bring_to_front()
-                                if pick_date:
+                                captured, handler = item["captured"], item["handler"]
+                                try:
+                                    parsed = await collect_matrix_result(
+                                        page, captured, item["label"], step=step_idx, expect_nav=(step_idx == 1)
+                                    )
+                                finally:
+                                    page.remove_listener("response", handler)
+                                    item["captured"], item["handler"] = None, None
+
+                                record_step(item, step_idx, cur, parsed)
+
+                                if not item["done"] and next_cur is not None:
                                     if "/booking/search" in page.url:
-                                        raise AbortScanError(f"[{item['label']}] step={step} already at /booking/search")
-                                    await select_datepicker_date(page, cur, in_popup=False)
-                                captured, handler = attach_matrix_capture(page)
-                                pending.append((item, captured, handler))
-                                await page.get_by_role("button", name="항공편 검색").first.click()
-                                await page.wait_for_timeout(50)
-
-                            # Pass 2: revisit tabs in order and collect results
-                            for item, captured, _ in pending:
-                                await item["page"].bring_to_front()
-                                parsed = await collect_matrix_result(
-                                    item["page"], captured, item["label"], step=step, expect_nav=expect_nav
-                                )
-                                record_step(item, step, cur, parsed)
-                        finally:
-                            for item, _, handler in pending:
-                                item["page"].remove_listener("response", handler)
-
-                    # 4. 탭 10개 순회하며 검색 버튼 연속 클릭 후 결과 수집 (1회차)
-                    log_line(f"[4/5] 탭 {len(tabs)}개 순회 1회차 검색 연속 클릭 시작", log_path)
-                    await run_round(tabs, step=1, cur=start_date, pick_date=False, expect_nav=True)
-
-                    # 5. 탭 순회하며 1달씩(-step_days) 옮겨 연속 클릭 후 결과 수집 (2~max_steps회차)
-                    log_line(f"[5/5] 탭 순회 1달(-{args.step_days}일) 이동 조회 시작 (2~{args.max_steps}회차)", log_path)
-                    prev_cur = start_date
-                    for step in range(2, args.max_steps + 1):
-                        cur = max(today, start_date - timedelta(days=args.step_days * (step - 1)))
-                        if cur == prev_cur:
-                            break
-                        prev_cur = cur
-
-                        active = [t for t in tabs if not t["done"]]
-                        if not active:
-                            log_line("[5/5] 모든 도시 프레스티지 발견 완료, 조기 종료", log_path)
-                            break
-
-                        await run_round(active, step=step, cur=cur, pick_date=True, expect_nav=False)
+                                        raise AbortScanError(
+                                            f"[{item['label']}] step={step_idx + 1} already at /booking/search"
+                                        )
+                                    await select_datepicker_date(page, next_cur, in_popup=False)
+                                    captured2, handler2 = attach_matrix_capture(page)
+                                    item["captured"], item["handler"] = captured2, handler2
+                                    await page.get_by_role("button", name="항공편 검색").first.click()
+                                    await page.wait_for_timeout(50)
+                    finally:
+                        for item in tabs:
+                            if item["handler"] is not None:
+                                item["page"].remove_listener("response", item["handler"])
+                                item["captured"], item["handler"] = None, None
                 finally:
                     await ctx.close()
         except AbortScanError as ae:

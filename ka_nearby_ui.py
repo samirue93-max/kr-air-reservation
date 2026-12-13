@@ -1,4 +1,4 @@
-"""Korean Air 2-passenger mileage prestige scanner (sequential 5-city batches, UI warmup + calendarFareMatrix fetch)."""
+"""Korean Air 2-passenger mileage prestige scanner (10-tab sequential UI round-robin)."""
 import argparse
 import asyncio
 from datetime import date, datetime, timedelta
@@ -50,24 +50,9 @@ CITY_NAMES = {
     "EWR": "뉴욕(뉴어크)",
     "YYZ": "토론토",
 }
-DEFAULT_TRAVELERS = [
-    {
-        "travellerType": "ADT",
-        "fqtvNumber": os.environ.get("KA_SKYPASS_1", ""),
-        "lastName": os.environ.get("KA_LAST_1", ""),
-        "firstName": os.environ.get("KA_FIRST_1", ""),
-        "discountCode": "",
-    },
-    {
-        "travellerType": "ADT",
-        "fqtvNumber": os.environ.get("KA_SKYPASS_2", ""),
-        "lastName": os.environ.get("KA_LAST_2", ""),
-        "firstName": os.environ.get("KA_FIRST_2", ""),
-        "discountCode": "",
-    },
-]
-EXTRA_PAX_NAME = f"{DEFAULT_TRAVELERS[1]['lastName']} {DEFAULT_TRAVELERS[1]['firstName']}".strip()
+EXTRA_PAX_NAME = f"{os.environ.get('KA_LAST_2', '')} {os.environ.get('KA_FIRST_2', '')}".strip()
 DOW_KO = ["월", "화", "수", "목", "금", "토", "일"]
+MONTH_RE = re.compile(r"(\d{4})년\s*(\d{1,2})월")
 
 
 class AbortScanError(RuntimeError):
@@ -128,22 +113,6 @@ def parse_matrix_prestige(data: dict) -> dict:
     }
 
 
-async def read_ksessionid(page) -> str:
-    ksid = await page.evaluate("""() => {
-        for (let i = 0; i < sessionStorage.length; i++) {
-            const k = sessionStorage.key(i);
-            if (k && k.toLowerCase().includes('ksession')) return sessionStorage.getItem(k);
-        }
-        const m = document.cookie.match(/ksessionid=([^;]+)/i);
-        return m ? m[1] : '';
-    }""")
-    if not ksid:
-        for c in await page.context.cookies():
-            if "ksession" in c["name"].lower():
-                return c["value"]
-    return ksid or ""
-
-
 async def check_signed_in(page) -> bool:
     return bool(await page.evaluate(f"""async () => {{
         try {{
@@ -170,57 +139,106 @@ async def setup_viewport(ctx, page, hidden: bool):
     await page.set_viewport_size({"width": 1920, "height": 1072})
 
 
-async def ensure_logged_in(page) -> str:
+async def dismiss_cookie_banner(page, timeout_ms: int = 5000):
+    cookie_btn = page.get_by_role("button", name="모든 쿠키 허용")
+    try:
+        await cookie_btn.wait_for(state="visible", timeout=timeout_ms)
+        await cookie_btn.click()
+        await page.wait_for_timeout(300)
+    except Exception:
+        pass
+
+
+async def step1_login(page):
+    """Step 1: Open Korean Air home, dismiss cookie banner, log in and verify session."""
     if not DEFAULT_ID or not DEFAULT_PW:
         raise AbortScanError("KA_ID/KA_PW missing in .env")
 
     await page.goto(KA_HOME, wait_until="domcontentloaded", timeout=45000)
     await page.wait_for_timeout(2000)
+    await dismiss_cookie_banner(page, timeout_ms=5000)
 
-    cookie_btn = page.get_by_role("button", name="모든 쿠키 허용")
-    try:
-        await cookie_btn.wait_for(state="visible", timeout=5000)
-        await cookie_btn.click()
-        await page.wait_for_timeout(400)
-    except Exception:
-        pass
+    if await check_signed_in(page):
+        return
 
-    signed_in = await check_signed_in(page)
     mileage_btn = page.get_by_role("button", name="마일리지 예매")
     await mileage_btn.wait_for(state="visible", timeout=20000)
     await mileage_btn.click()
     await page.wait_for_timeout(700)
 
-    if not signed_in:
-        dlg = page.locator(".dialog.-login.-active")
-        await dlg.wait_for(state="visible", timeout=10000)
-        await dlg.get_by_role("textbox", name=re.compile(r"아이디")).fill(DEFAULT_ID)
-        await dlg.get_by_role("textbox", name=re.compile(r"비밀번호")).fill(DEFAULT_PW)
-        await dlg.get_by_role("button", name="로그인", exact=True).click()
+    dlg = page.locator(".dialog.-login.-active")
+    await dlg.wait_for(state="visible", timeout=10000)
+    await dlg.get_by_role("textbox", name=re.compile(r"아이디")).fill(DEFAULT_ID)
+    await dlg.get_by_role("textbox", name=re.compile(r"비밀번호")).fill(DEFAULT_PW)
+    await dlg.get_by_role("button", name="로그인", exact=True).click()
 
-        # Poll signinStatus instead of fixed sleep
-        for _ in range(30):
-            await page.wait_for_timeout(500)
-            if await check_signed_in(page):
-                signed_in = True
-                break
-        if not signed_in:
-            raise AbortScanError("Login verification failed (signinStatus remained false)")
+    for _ in range(30):
+        await page.wait_for_timeout(500)
+        if await check_signed_in(page):
+            await page.wait_for_timeout(800)
+            return
+    raise AbortScanError("Login verification failed (signinStatus remained false)")
 
-        await mileage_btn.wait_for(state="visible", timeout=20000)
-        await mileage_btn.click()
-        await page.wait_for_timeout(600)
+
+async def select_datepicker_date(page, target: date, in_popup: bool):
+    """Open 출발일 datepicker, navigate 2-month calendar to target, and click target day."""
+    await page.get_by_role("button", name=re.compile(r"출발일")).first.click()
+    await page.wait_for_timeout(600)
+
+    scope = page.locator("#popupArea") if in_popup else page
+    month_loc = scope.locator(".ui-datepicker__calendar-month-text")
+    target_ym = (target.year, target.month)
+    month_pat = re.compile(rf"{target.year}년\s*{target.month}월")
+
+    for _ in range(16):
+        cand = month_loc.filter(has_text=month_pat).first
+        if await cand.count() > 0 and await cand.is_visible():
+            break
+
+        visible_yms = []
+        for idx in range(await month_loc.count()):
+            el = month_loc.nth(idx)
+            if await el.is_visible():
+                txt = (await el.inner_text()).strip()
+                m = MONTH_RE.search(txt)
+                if m:
+                    visible_yms.append((int(m.group(1)), int(m.group(2))))
+
+        if not visible_yms:
+            await page.wait_for_timeout(300)
+            continue
+
+        nav_label = "지난 2달" if target_ym < min(visible_yms) else "다음 2달"
+        nav_btn = scope.locator("button:visible").filter(has_text=nav_label).first
+        await nav_btn.wait_for(state="visible", timeout=5000)
+        await nav_btn.click()
+        await page.wait_for_timeout(250)
+    else:
+        raise AbortScanError(f"Datepicker could not reach {target.isoformat()}")
+
+    cal = scope.locator(".ui-datepicker__calendar").filter(
+        has=scope.locator(".ui-datepicker__calendar-month-text", has_text=month_pat)
+    ).first
+    day_cell = cal.locator("td[role='button']").filter(has_text=re.compile(rf"(?:^|\s){target.day}일,")).first
+    await day_cell.wait_for(state="visible", timeout=5000)
+    await day_cell.click()
+    await page.wait_for_timeout(350)
+
+
+async def step3_prepare_tab(page, city: str, target: date):
+    """Step 3: Fill search form on home page up to right before clicking 항공편 검색."""
+    await page.bring_to_front()
+    await dismiss_cookie_banner(page, timeout_ms=1000)
+
+    mileage_btn = page.get_by_role("button", name="마일리지 예매")
+    await mileage_btn.wait_for(state="visible", timeout=20000)
+    await mileage_btn.click()
+    await page.wait_for_timeout(500)
 
     await page.locator("label").filter(has_text="편도").click()
     await page.wait_for_timeout(400)
-    return await read_ksessionid(page)
 
-
-async def warmup_via_ui_search(page, city: str, target: date) -> tuple[str, dict]:
-    """Perform 1 real 2-pax UI search to /booking/calendar-fare-bonus and capture its matrix JSON."""
-    city_label = CITY_NAMES.get(city, city)
-
-    # 1. Select 2nd family passenger (2 pax)
+    # 2nd family passenger (2 pax)
     if EXTRA_PAX_NAME:
         await page.get_by_role("button", name=re.compile(r"탑승객")).first.click()
         await page.wait_for_timeout(500)
@@ -233,9 +251,9 @@ async def warmup_via_ui_search(page, city: str, target: date) -> tuple[str, dict
         await page.locator("#popupArea kds-button:visible").filter(has_text="선택").first.click()
         await page.wait_for_timeout(400)
 
-    # 2. Destination
+    # Destination
     await page.locator("button.ui-fromto__button.-order3").first.click()
-    await page.wait_for_timeout(500)
+    await page.wait_for_timeout(450)
     combo = page.get_by_role("combobox", name="도착지 검색")
     await combo.wait_for(state="visible", timeout=10000)
     await combo.fill("")
@@ -243,35 +261,20 @@ async def warmup_via_ui_search(page, city: str, target: date) -> tuple[str, dict
     opt = page.get_by_role("option", name=re.compile(rf"\b{re.escape(city)}\b")).first
     await opt.wait_for(state="visible", timeout=8000)
     await opt.click()
-    await page.wait_for_timeout(500)
+    await page.wait_for_timeout(450)
 
-    # 3. Departure date (2-month desktop calendar)
-    await page.get_by_role("button", name=re.compile(r"출발일")).click()
-    await page.wait_for_timeout(700)
-    month_loc = page.locator(".ui-datepicker__calendar-month-text")
-    month_pat = re.compile(rf"{target.year}년\s*{target.month}월")
-    next_btn = page.locator("#popupArea button:visible").filter(has_text="다음 2달").first
-    for _ in range(12):
-        cand = month_loc.filter(has_text=month_pat).first
-        if await cand.count() > 0 and await cand.is_visible():
-            break
-        await next_btn.wait_for(state="visible", timeout=5000)
-        await next_btn.click()
-        await page.wait_for_timeout(200)
+    # Departure date
+    await select_datepicker_date(page, target, in_popup=True)
 
-    cal = page.locator(".ui-datepicker__calendar").filter(
-        has=page.locator(".ui-datepicker__calendar-month-text", has_text=month_pat)
-    ).first
-    await cal.locator("td[role='button']").filter(has_text=re.compile(rf"(?:^|\s){target.day}일,")).first.click()
-    await page.wait_for_timeout(400)
-
-    # 4. Ensure nearby dates checked
+    # Nearby dates checkbox
     cb = page.get_by_role("checkbox", name="가까운 날짜 함께 조회").first
     if not await cb.is_checked():
         await page.get_by_text("가까운 날짜 함께 조회", exact=True).first.click()
         await page.wait_for_timeout(300)
 
-    # 5. Capture calendarFareMatrix response during search click & detect /booking/search redirect immediately
+
+async def click_search_and_capture(page, city_label: str, step: int, expect_nav: bool) -> dict:
+    """Click 항공편 검색, abort immediately on /booking/search or HTTP != 200, return parsed matrix."""
     captured: dict = {}
 
     async def on_resp(resp):
@@ -292,64 +295,22 @@ async def warmup_via_ui_search(page, city: str, target: date) -> tuple[str, dict
         for _ in range(50):  # up to 20s, polling every 400ms
             await page.wait_for_timeout(400)
             if "/booking/search" in page.url:
-                raise AbortScanError(f"warmup redirected to /booking/search ({city_label}, Akamai/empty block)")
+                raise AbortScanError(f"[{city_label}] step={step} redirected to /booking/search (Akamai/empty block)")
             if captured.get("status") and captured["status"] != 200:
-                raise AbortScanError(f"warmup HTTP {captured['status']} ({city_label})")
-            if "/booking/calendar-fare-bonus" in page.url and await td_loc.is_visible():
-                break
+                raise AbortScanError(f"[{city_label}] step={step} HTTP {captured['status']}")
+            if captured.get("status") == 200:
+                if not expect_nav or ("/booking/calendar-fare-bonus" in page.url and await td_loc.is_visible()):
+                    await page.wait_for_timeout(300)
+                    break
         else:
-            raise AbortScanError(f"warmup timed out waiting for calendar table ({city_label}, url={page.url})")
+            raise AbortScanError(f"[{city_label}] step={step} timed out waiting for calendar (url={page.url})")
     finally:
         page.remove_listener("response", on_resp)
 
-    ksid = await read_ksessionid(page)
-    return ksid, captured
-
-
-async def fetch_calendar_matrix(page, ksid: str, origin: str, dest: str, anchor: date, travelers: list[dict]) -> dict:
-    payload = {
-        "commercialFareFamilies": ["KEBONUSNEW"],
-        "sta": False,
-        "adult": len(travelers),
-        "child": 0,
-        "infant": 0,
-        "segmentList": [{
-            "departureDate": anchor.strftime("%Y%m%d"),
-            "departureAirport": origin,
-            "arrivalAirport": dest,
-        }],
-        "travelers": travelers,
-        "corporateCode": "",
-        "type": "[KeCalendarFareBonusMatrixRequest] Set KeCalendarFareBonusMatrixRequest",
-    }
-    res = await page.evaluate(
-        """async ({ url, ksid, payload }) => {
-            const headers = {
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'channel': 'pc',
-                'timestamp': String(Date.now()),
-                'x-queueit-ajaxpageurl': 'https%3A%2F%2Fwww.koreanair.com%2Fbooking%2Fcalendar-fare-bonus',
-            };
-            if (ksid) {
-                headers['ksessionid'] = ksid;
-                headers['x-session-id'] = ksid;
-            }
-            const r = await fetch(url, {
-                method: 'POST',
-                credentials: 'include',
-                headers,
-                body: JSON.stringify(payload),
-            });
-            return { status: r.status, text: await r.text() };
-        }""",
-        {"url": MATRIX_API, "ksid": ksid, "payload": payload},
-    )
-    try:
-        body = json.loads(res["text"])
-    except Exception:
-        body = {"raw": res["text"][:300]}
-    return {"status": res["status"], "body": body}
+    parsed = parse_matrix_prestige(captured["body"])
+    if parsed["total_days"] == 0:
+        raise AbortScanError(f"[{city_label}] step={step} empty calendar (0d)")
+    return parsed
 
 
 async def run(args):
@@ -357,7 +318,6 @@ async def run(args):
     start_date = datetime.strptime(args.date, "%Y-%m-%d").date()
     today = date.today()
     hidden = args.hidden
-    travelers = DEFAULT_TRAVELERS
 
     log_path = Path(args.log) if args.log else None
     if log_path:
@@ -380,123 +340,127 @@ async def run(args):
         "start_date": args.date,
         "step_days": args.step_days,
         "max_steps": args.max_steps,
-        "passenger_count": len(travelers),
+        "passenger_count": 2 if EXTRA_PAX_NAME else 1,
         "aborted": False,
         "abort_reason": None,
         "cities": {},
     }
 
-    batch_size = args.batch_size if args.batch_size > 0 else len(cities)
-    batches = [cities[i : i + batch_size] for i in range(0, len(cities), batch_size)]
-
     def save_results():
         if args.out:
             Path(args.out).write_text(json.dumps(out_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    for b_idx, batch in enumerate(batches, start=1):
-        if out_data["aborted"]:
-            break
-        batch_labels = [CITY_NAMES.get(c, c) for c in batch]
-        log_line(f"[BATCH {b_idx}/{len(batches)}] 새 임시 프로필 기동: {batch_labels}", log_path)
+    with tempfile.TemporaryDirectory(prefix="ka_scan_10tab_", ignore_cleanup_errors=True) as tmp_profile:
+        opts = dict(launch_opts, user_data_dir=tmp_profile)
+        try:
+            async with Stealth().use_async(async_playwright()) as p:
+                ctx = await p.chromium.launch_persistent_context(**opts)
+                try:
+                    # 1. 로그인
+                    tab0 = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                    await setup_viewport(ctx, tab0, hidden)
+                    log_line("[1/5] 대한항공 로그인 중...", log_path)
+                    await step1_login(tab0)
+                    log_line("[1/5] 로그인 완료", log_path)
 
-        with tempfile.TemporaryDirectory(prefix=f"ka_scan_b{b_idx}_", ignore_cleanup_errors=True) as tmp_profile:
-            opts = dict(launch_opts, user_data_dir=tmp_profile)
-            try:
-                async with Stealth().use_async(async_playwright()) as p:
-                    ctx = await p.chromium.launch_persistent_context(**opts)
-                    try:
-                        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-                        await setup_viewport(ctx, page, hidden)
-                        ksid = await ensure_logged_in(page)
-                        ksid_w, warmup_resp = await warmup_via_ui_search(page, batch[0], start_date)
-                        ksid = ksid_w or ksid
+                    # 2. 탭 10개 생성 + 대한항공 홈페이지 이동
+                    log_line(f"[2/5] 탭 {len(cities)}개 생성 및 홈페이지 이동 중...", log_path)
+                    tabs = []
+                    for idx, city in enumerate(cities):
+                        page = tab0 if idx == 0 else await ctx.new_page()
+                        if idx > 0:
+                            await page.set_viewport_size({"width": 1920, "height": 1072})
+                            await page.goto(KA_HOME, wait_until="domcontentloaded", timeout=45000)
+                            await page.wait_for_timeout(600)
+                        label = CITY_NAMES.get(city, city)
+                        city_res = {
+                            "city_name": label,
+                            "has_prestige": False,
+                            "found_at_step": None,
+                            "found_range": None,
+                            "prestige_dates": [],
+                            "searched_steps": 0,
+                            "steps": [],
+                        }
+                        out_data["cities"][city] = city_res
+                        tabs.append({"city": city, "label": label, "page": page, "done": False, "res": city_res})
+                    log_line(f"[2/5] 탭 {len(tabs)}개 준비 완료", log_path)
+
+                    # 3. 10개 도시 검색 클릭 직전까지 진행
+                    log_line(f"[3/5] {len(tabs)}개 도시 검색 조건 입력 중 (출발일={start_date.isoformat()}, 2인)...", log_path)
+                    for idx, item in enumerate(tabs, start=1):
+                        await step3_prepare_tab(item["page"], item["city"], start_date)
+                        log_line(f"[3/5] ({idx}/{len(tabs)}) {item['label']} 검색 직전 세팅 완료", log_path)
+
+                    def record_step(item: dict, step: int, cur: date, parsed: dict):
+                        date_labels = [x["date"] for x in parsed["prestige_dates"]]
+                        item["res"]["steps"].append({
+                            "step": step,
+                            "anchor": cur.isoformat(),
+                            "range": parsed["range"],
+                            "total_days": parsed["total_days"],
+                            "prestige": date_labels,
+                        })
+                        item["res"]["searched_steps"] = step
+                        flag = f"YES {date_labels}" if parsed["has_prestige"] else "NO"
                         log_line(
-                            f"[INFO] batch={b_idx} warmup_ok url={page.url} start={args.date} "
-                            f"step=-{args.step_days}d max={args.max_steps} pax={len(travelers)} ksid={'yes' if ksid else 'no'}",
+                            f"[STEP {step}/{args.max_steps}][{item['label']}] anchor={cur.isoformat()} "
+                            f"range={parsed['range']} ({parsed['total_days']}d) prestige={flag}",
                             log_path,
                         )
+                        if parsed["has_prestige"]:
+                            item["res"].update({
+                                "has_prestige": True,
+                                "found_at_step": step,
+                                "found_range": parsed["range"],
+                                "prestige_dates": parsed["prestige_dates"],
+                            })
+                            item["done"] = True
+                        save_results()
 
-                        for c_idx, city in enumerate(batch):
-                            city_label = CITY_NAMES.get(city, city)
-                            cur = start_date
-                            steps_log = []
-                            city_res = {
-                                "city_name": city_label,
-                                "has_prestige": False,
-                                "found_at_step": None,
-                                "found_range": None,
-                                "prestige_dates": [],
-                                "searched_steps": 0,
-                                "steps": steps_log,
-                            }
+                    # 4. 탭 10개 순회하며 검색 버튼 클릭 (1회차)
+                    log_line(f"[4/5] 탭 {len(tabs)}개 순회하며 1회차 검색 클릭 시작", log_path)
+                    for item in tabs:
+                        await item["page"].bring_to_front()
+                        parsed = await click_search_and_capture(item["page"], item["label"], step=1, expect_nav=True)
+                        record_step(item, 1, start_date, parsed)
+                        await item["page"].wait_for_timeout(300)
 
-                            for step in range(1, args.max_steps + 1):
-                                if "/booking/search" in page.url:
-                                    raise AbortScanError(f"redirected to /booking/search at {city_label} step={step}")
+                    # 5. 탭 순회하며 1달씩(-step_days) 옮겨가며 조회 (2~max_steps회차)
+                    log_line(f"[5/5] 탭 순회 1달(-{args.step_days}일) 이동 조회 시작 (2~{args.max_steps}회차)", log_path)
+                    prev_cur = start_date
+                    for step in range(2, args.max_steps + 1):
+                        cur = max(today, start_date - timedelta(days=args.step_days * (step - 1)))
+                        if cur == prev_cur:
+                            break
+                        prev_cur = cur
 
-                                # Reuse warmup response for batch[0] step 1 (avoid duplicate call)
-                                if c_idx == 0 and step == 1 and warmup_resp.get("status") == 200:
-                                    resp = warmup_resp
-                                else:
-                                    resp = await fetch_calendar_matrix(page, ksid, args.origin, city, cur, travelers)
+                        active = [t for t in tabs if not t["done"]]
+                        if not active:
+                            log_line("[5/5] 모든 도시 프레스티지 발견 완료, 조기 종료", log_path)
+                            break
 
-                                if resp["status"] != 200:
-                                    raise AbortScanError(f"[{city_label}] step={step}/{args.max_steps} HTTP {resp['status']}")
-
-                                parsed = parse_matrix_prestige(resp["body"])
-                                if parsed["total_days"] == 0:
-                                    raise AbortScanError(f"[{city_label}] step={step}/{args.max_steps} empty calendar (0d)")
-
-                                date_labels = [x["date"] for x in parsed["prestige_dates"]]
-                                steps_log.append({
-                                    "step": step,
-                                    "anchor": cur.isoformat(),
-                                    "range": parsed["range"],
-                                    "total_days": parsed["total_days"],
-                                    "prestige": date_labels,
-                                })
-                                flag = f"YES {date_labels}" if parsed["has_prestige"] else "NO"
-                                log_line(
-                                    f"[B{b_idx}:{city_label}] step={step}/{args.max_steps} anchor={cur.isoformat()} "
-                                    f"range={parsed['range']} ({parsed['total_days']}d) prestige={flag}",
-                                    log_path,
-                                )
-
-                                if parsed["has_prestige"]:
-                                    city_res.update({
-                                        "has_prestige": True,
-                                        "found_at_step": step,
-                                        "found_range": parsed["range"],
-                                        "prestige_dates": parsed["prestige_dates"],
-                                        "searched_steps": step,
-                                    })
-                                    break
-
-                                city_res["searched_steps"] = step
-                                next_cur = cur - timedelta(days=args.step_days)
-                                if next_cur < today:
-                                    next_cur = today
-                                if next_cur == cur:
-                                    break
-                                cur = next_cur
-                                await page.wait_for_timeout(350)
-
-                            out_data["cities"][city] = city_res
-                            save_results()
-                    finally:
-                        await ctx.close()
-            except AbortScanError as ae:
-                out_data["aborted"] = True
-                out_data["abort_reason"] = str(ae)
-                log_line(f"[ABORT] {ae}", log_path)
-                save_results()
-                break
-            except Exception as e:
-                out_data["aborted"] = True
-                out_data["abort_reason"] = f"batch {b_idx} error: {e}"
-                log_line(f"[ABORT] batch={b_idx} error={e}", log_path)
-                save_results()
-                break
+                        for item in active:
+                            page = item["page"]
+                            await page.bring_to_front()
+                            if "/booking/search" in page.url:
+                                raise AbortScanError(f"[{item['label']}] step={step} already at /booking/search")
+                            await select_datepicker_date(page, cur, in_popup=False)
+                            parsed = await click_search_and_capture(page, item["label"], step=step, expect_nav=False)
+                            record_step(item, step, cur, parsed)
+                            await page.wait_for_timeout(300)
+                finally:
+                    await ctx.close()
+        except AbortScanError as ae:
+            out_data["aborted"] = True
+            out_data["abort_reason"] = str(ae)
+            log_line(f"[ABORT] {ae}", log_path)
+            save_results()
+        except Exception as e:
+            out_data["aborted"] = True
+            out_data["abort_reason"] = f"error: {e}"
+            log_line(f"[ABORT] error={e}", log_path)
+            save_results()
 
     save_results()
     if args.out:
@@ -522,17 +486,16 @@ def self_check():
     assert res["total_days"] == 2 and res["range"] == "2027-02-26 ~ 2027-02-27", res
     assert res["has_prestige"] and len(res["prestige_dates"]) == 1, res
     assert res["prestige_dates"][0]["date"] == "2027-02-26 (금)" and res["prestige_dates"][0]["mileage"] == "125000", res
+    assert MONTH_RE.search("2027년\u00a0\u00a012월").groups() == ("2027", "12")
     print("self_check OK")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--origin", default="sel")
     ap.add_argument("--cities", default=DEFAULT_CITIES, help="Comma-separated airport codes")
     ap.add_argument("--date", default=default_target_date(360), help="Start anchor date YYYY-MM-DD (default: today+360d)")
     ap.add_argument("--step-days", type=int, default=30, help="Days to step backward per iteration")
     ap.add_argument("--max-steps", type=int, default=9, help="Max iterations per city")
-    ap.add_argument("--batch-size", type=int, default=5, help="New Chrome profile per N cities")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "ka_nearby_results.json"))
     ap.add_argument("--log", default=str(LOG_FILE))
     ap.add_argument("--hidden", action="store_true", help="Hide browser window off-screen")

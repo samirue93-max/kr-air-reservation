@@ -217,7 +217,7 @@ async def select_datepicker_date(page, target: date, in_popup: bool):
         raise AbortScanError(f"Datepicker could not reach {target.isoformat()}")
 
     cal = scope.locator(".ui-datepicker__calendar").filter(
-        has=scope.locator(".ui-datepicker__calendar-month-text", has_text=month_pat)
+        has=page.locator(".ui-datepicker__calendar-month-text", has_text=month_pat)
     ).first
     day_cell = cal.locator("td[role='button']").filter(has_text=re.compile(rf"(?:^|\s){target.day}일,")).first
     await day_cell.wait_for(state="visible", timeout=5000)

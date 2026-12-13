@@ -358,7 +358,7 @@ async def run(args):
     abort_event = asyncio.Event()
 
     async def run_batch(b_idx: int, batch: list[str]):
-        await asyncio.sleep((b_idx - 1) * 8.0)
+        await asyncio.sleep((b_idx - 1) * 2.0)
         if abort_event.is_set():
             return
         batch_labels = [CITY_NAMES.get(c, c) for c in batch]

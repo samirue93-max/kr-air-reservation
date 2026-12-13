@@ -1,0 +1,6 @@
+.env
+*.log
+*.png
+*.har
+ka_nearby_results.json
+__pycache__/

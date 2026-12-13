@@ -183,7 +183,7 @@ async def step1_login(page):
 async def select_datepicker_date(page, target: date, in_popup: bool):
     """Open 출발일 datepicker, navigate 2-month calendar to target, and click target day."""
     await page.get_by_role("button", name=re.compile(r"출발일")).first.click()
-    await page.wait_for_timeout(600)
+    await page.wait_for_timeout(300)
 
     scope = page.locator("#popupArea") if in_popup else page
     month_loc = scope.locator(".ui-datepicker__calendar-month-text")
@@ -205,14 +205,14 @@ async def select_datepicker_date(page, target: date, in_popup: bool):
                     visible_yms.append((int(m.group(1)), int(m.group(2))))
 
         if not visible_yms:
-            await page.wait_for_timeout(300)
+            await page.wait_for_timeout(200)
             continue
 
         nav_label = "지난 2달" if target_ym < min(visible_yms) else "다음 2달"
         nav_btn = scope.locator("button:visible").filter(has_text=nav_label).first
         await nav_btn.wait_for(state="visible", timeout=5000)
         await nav_btn.click()
-        await page.wait_for_timeout(250)
+        await page.wait_for_timeout(150)
     else:
         raise AbortScanError(f"Datepicker could not reach {target.isoformat()}")
 
@@ -222,7 +222,7 @@ async def select_datepicker_date(page, target: date, in_popup: bool):
     day_cell = cal.locator("td[role='button']").filter(has_text=re.compile(rf"(?:^|\s){target.day}일,")).first
     await day_cell.wait_for(state="visible", timeout=5000)
     await day_cell.click()
-    await page.wait_for_timeout(350)
+    await page.wait_for_timeout(150)
 
 
 async def step3_prepare_tab(page, city: str, target: date):
@@ -273,8 +273,8 @@ async def step3_prepare_tab(page, city: str, target: date):
         await page.wait_for_timeout(300)
 
 
-async def click_search_and_capture(page, city_label: str, step: int, expect_nav: bool) -> dict:
-    """Click 항공편 검색, abort immediately on /booking/search or HTTP != 200, return parsed matrix."""
+def attach_matrix_capture(page) -> tuple[dict, object]:
+    """Attach a response listener for calendarFareMatrix and return (captured_dict, handler)."""
     captured: dict = {}
 
     async def on_resp(resp):
@@ -286,26 +286,23 @@ async def click_search_and_capture(page, city_label: str, step: int, expect_nav:
                 captured["body"] = {"raw": (await resp.text())[:300]}
 
     page.on("response", on_resp)
-    try:
-        await page.get_by_role("button", name="항공편 검색").first.click()
-        td_loc = page.locator("table td:visible").filter(
-            has_text=re.compile(r"일반석|프리미엄석|프레스티지|일등석|좌석 없음|운항편 없음")
-        ).first
+    return captured, on_resp
 
-        for _ in range(50):  # up to 20s, polling every 400ms
-            await page.wait_for_timeout(400)
-            if "/booking/search" in page.url:
-                raise AbortScanError(f"[{city_label}] step={step} redirected to /booking/search (Akamai/empty block)")
-            if captured.get("status") and captured["status"] != 200:
-                raise AbortScanError(f"[{city_label}] step={step} HTTP {captured['status']}")
-            if captured.get("status") == 200:
-                if not expect_nav or ("/booking/calendar-fare-bonus" in page.url and await td_loc.is_visible()):
-                    await page.wait_for_timeout(300)
-                    break
-        else:
-            raise AbortScanError(f"[{city_label}] step={step} timed out waiting for calendar (url={page.url})")
-    finally:
-        page.remove_listener("response", on_resp)
+
+async def collect_matrix_result(page, captured: dict, city_label: str, step: int, expect_nav: bool) -> dict:
+    """Wait for captured calendarFareMatrix result, abort immediately on /booking/search or HTTP != 200."""
+    dep_btn = page.get_by_role("button", name=re.compile(r"출발일")).first
+    for _ in range(100):  # up to 20s, polling every 200ms
+        if "/booking/search" in page.url:
+            raise AbortScanError(f"[{city_label}] step={step} redirected to /booking/search (Akamai/empty block)")
+        if captured.get("status") and captured["status"] != 200:
+            raise AbortScanError(f"[{city_label}] step={step} HTTP {captured['status']}")
+        if captured.get("status") == 200:
+            if not expect_nav or ("/booking/calendar-fare-bonus" in page.url and await dep_btn.is_visible()):
+                break
+        await page.wait_for_timeout(200)
+    else:
+        raise AbortScanError(f"[{city_label}] step={step} timed out waiting for calendar (url={page.url})")
 
     parsed = parse_matrix_prestige(captured["body"])
     if parsed["total_days"] == 0:
@@ -418,15 +415,37 @@ async def run(args):
                             item["done"] = True
                         save_results()
 
-                    # 4. 탭 10개 순회하며 검색 버튼 클릭 (1회차)
-                    log_line(f"[4/5] 탭 {len(tabs)}개 순회하며 1회차 검색 클릭 시작", log_path)
-                    for item in tabs:
-                        await item["page"].bring_to_front()
-                        parsed = await click_search_and_capture(item["page"], item["label"], step=1, expect_nav=True)
-                        record_step(item, 1, start_date, parsed)
-                        await item["page"].wait_for_timeout(300)
+                    async def run_round(active_tabs: list[dict], step: int, cur: date, pick_date: bool, expect_nav: bool):
+                        # Pass 1: trigger 항공편 검색 across all active tabs with zero post-click wait
+                        pending = []
+                        try:
+                            for item in active_tabs:
+                                page = item["page"]
+                                await page.bring_to_front()
+                                if pick_date:
+                                    if "/booking/search" in page.url:
+                                        raise AbortScanError(f"[{item['label']}] step={step} already at /booking/search")
+                                    await select_datepicker_date(page, cur, in_popup=False)
+                                captured, handler = attach_matrix_capture(page)
+                                pending.append((item, captured, handler))
+                                await page.get_by_role("button", name="항공편 검색").first.click()
 
-                    # 5. 탭 순회하며 1달씩(-step_days) 옮겨가며 조회 (2~max_steps회차)
+                            # Pass 2: revisit tabs in order and collect results
+                            for item, captured, _ in pending:
+                                await item["page"].bring_to_front()
+                                parsed = await collect_matrix_result(
+                                    item["page"], captured, item["label"], step=step, expect_nav=expect_nav
+                                )
+                                record_step(item, step, cur, parsed)
+                        finally:
+                            for item, _, handler in pending:
+                                item["page"].remove_listener("response", handler)
+
+                    # 4. 탭 10개 순회하며 검색 버튼 연속 클릭 후 결과 수집 (1회차)
+                    log_line(f"[4/5] 탭 {len(tabs)}개 순회 1회차 검색 연속 클릭 시작", log_path)
+                    await run_round(tabs, step=1, cur=start_date, pick_date=False, expect_nav=True)
+
+                    # 5. 탭 순회하며 1달씩(-step_days) 옮겨 연속 클릭 후 결과 수집 (2~max_steps회차)
                     log_line(f"[5/5] 탭 순회 1달(-{args.step_days}일) 이동 조회 시작 (2~{args.max_steps}회차)", log_path)
                     prev_cur = start_date
                     for step in range(2, args.max_steps + 1):
@@ -440,15 +459,7 @@ async def run(args):
                             log_line("[5/5] 모든 도시 프레스티지 발견 완료, 조기 종료", log_path)
                             break
 
-                        for item in active:
-                            page = item["page"]
-                            await page.bring_to_front()
-                            if "/booking/search" in page.url:
-                                raise AbortScanError(f"[{item['label']}] step={step} already at /booking/search")
-                            await select_datepicker_date(page, cur, in_popup=False)
-                            parsed = await click_search_and_capture(page, item["label"], step=step, expect_nav=False)
-                            record_step(item, step, cur, parsed)
-                            await page.wait_for_timeout(300)
+                        await run_round(active, step=step, cur=cur, pick_date=True, expect_nav=False)
                 finally:
                     await ctx.close()
         except AbortScanError as ae:

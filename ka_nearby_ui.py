@@ -35,7 +35,7 @@ load_dotenv()
 
 DEFAULT_ID = os.environ.get("KA_ID", "")
 DEFAULT_PW = os.environ.get("KA_PW", "")
-DEFAULT_CITIES = "FRA,PRG,BUD,LIS,VIE,FCO,SYD,AKL,YYZ"
+DEFAULT_CITIES = "FRA,PRG,BUD,LIS,VIE,FCO,MXP,SYD,AKL,YYZ"
 CITY_NAMES = {
     "FRA": "프랑크푸르트",
     "PRG": "프라하",

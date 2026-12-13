@@ -324,7 +324,7 @@ async def run(args):
     cities = [c.strip().upper() for c in args.cities.split(",") if c.strip()]
     start_date = datetime.strptime(args.date, "%Y-%m-%d").date()
     today = date.today()
-    hidden = not args.headed
+    hidden = args.hidden
     travelers = DEFAULT_TRAVELERS[: args.pax]
 
     log_path = Path(args.log) if args.log else None
@@ -371,7 +371,15 @@ async def run(args):
                         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
                         await setup_viewport(ctx, page, hidden)
                         ksid = await ensure_logged_in(page)
-                        ksid = await warmup_via_ui_search(page, batch[0], start_date) or ksid
+                        for w_try in range(2):
+                            try:
+                                ksid = await warmup_via_ui_search(page, batch[0], start_date) or ksid
+                                break
+                            except Exception as we:
+                                if w_try == 1:
+                                    raise
+                                log_line(f"[BATCH {b_idx} WARMUP RETRY] {we}", log_path)
+                                ksid = await ensure_logged_in(page)
                         log_line(
                             f"[INFO] batch={b_idx} warmup_ok url={page.url} start={args.date} step=-{args.step_days}d "
                             f"max={args.max_steps} pax={len(travelers)} ksid={'yes' if ksid else 'no'}",
@@ -508,7 +516,7 @@ if __name__ == "__main__":
     ap.add_argument("--pax", type=int, default=2, choices=[1, 2], help="Passengers (1=JUNG, 2=JUNG+HEO)")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "ka_nearby_results.json"))
     ap.add_argument("--log", default=str(LOG_FILE))
-    ap.add_argument("--headed", action="store_true", help="Show browser window")
+    ap.add_argument("--hidden", action="store_true", help="Hide browser window off-screen")
     ap.add_argument("--self-check", action="store_true")
     cli_args = ap.parse_args()
     if cli_args.self_check:

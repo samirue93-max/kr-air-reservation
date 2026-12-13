@@ -256,10 +256,18 @@ async def step3_prepare_tab(page, city: str, target: date):
     await page.wait_for_timeout(450)
     combo = page.get_by_role("combobox", name="도착지 검색")
     await combo.wait_for(state="visible", timeout=10000)
-    await combo.fill("")
-    await combo.press_sequentially(city, delay=60)
     opt = page.get_by_role("option", name=re.compile(rf"\b{re.escape(city)}\b")).first
-    await opt.wait_for(state="visible", timeout=8000)
+    for attempt in range(2):
+        await combo.click()
+        await combo.fill("")
+        await combo.press_sequentially(city, delay=60)
+        try:
+            await opt.wait_for(state="visible", timeout=6000)
+            break
+        except Exception:
+            if attempt == 1:
+                raise
+            await page.wait_for_timeout(500)
     await opt.click()
     await page.wait_for_timeout(450)
 
@@ -435,6 +443,7 @@ async def run(args):
                                 captured, handler = attach_matrix_capture(page)
                                 pending.append((item, captured, handler))
                                 await page.get_by_role("button", name="항공편 검색").first.click()
+                                await page.wait_for_timeout(50)
 
                             # Pass 2: revisit tabs in order and collect results
                             for item, captured, _ in pending:

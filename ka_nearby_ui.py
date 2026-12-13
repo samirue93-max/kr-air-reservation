@@ -35,7 +35,7 @@ load_dotenv()
 
 DEFAULT_ID = os.environ.get("KA_ID", "")
 DEFAULT_PW = os.environ.get("KA_PW", "")
-DEFAULT_CITIES = "FRA,PRG,BUD,LIS,VIE,FCO,MXP,SYD,BNE,AKL,JFK,EWR,YYZ"
+DEFAULT_CITIES = "FRA,PRG,BUD,LIS,VIE,FCO,SYD,AKL,YYZ"
 CITY_NAMES = {
     "FRA": "프랑크푸르트",
     "PRG": "프라하",
@@ -358,7 +358,7 @@ async def run(args):
     abort_event = asyncio.Event()
 
     async def run_batch(b_idx: int, batch: list[str]):
-        await asyncio.sleep((b_idx - 1) * 2.0)
+        await asyncio.sleep((b_idx - 1) * 8.0)
         if abort_event.is_set():
             return
         batch_labels = [CITY_NAMES.get(c, c) for c in batch]

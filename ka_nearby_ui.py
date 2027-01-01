@@ -88,11 +88,17 @@ def send_kakao(room: str, text: str, log_path: Path | None = None) -> bool:
             log_line(f"[KAKAO] 입력창 없음: '{room}' (전송 생략)", log_path)
             return False
         msg = text.replace("\r\n", "\n").replace("\n", "\r\n")
-        user32.SendMessageW(edit, 0x000C, 0, msg)  # WM_SETTEXT
-        time.sleep(0.05)
+        # EM_SETSEL + EM_REPLACESEL triggers EN_CHANGE so KakaoTalk enables the Send button (WM_SETTEXT does not)
+        user32.SendMessageW(edit, 0x00B1, 0, -1)   # EM_SETSEL (all)
+        user32.SendMessageW(edit, 0x00C2, 1, msg)  # EM_REPLACESEL
+        time.sleep(0.1)
         user32.PostMessageW(edit, 0x0100, 0x0D, 0)  # WM_KEYDOWN VK_RETURN
         time.sleep(0.05)
         user32.PostMessageW(edit, 0x0101, 0x0D, 0)  # WM_KEYUP VK_RETURN
+        time.sleep(0.3)
+        if user32.GetWindowTextLengthW(edit) != 0:
+            log_line(f"[KAKAO] '{room}' 입력창 미비움 (전송 미확인)", log_path)
+            return False
         log_line(f"[KAKAO] '{room}' 전송 완료", log_path)
         return True
     except Exception as e:

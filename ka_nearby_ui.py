@@ -543,7 +543,7 @@ if __name__ == "__main__":
     ap.add_argument("--cities", default=DEFAULT_CITIES, help="Comma-separated airport codes")
     ap.add_argument("--date", default=default_target_date(360), help="Start anchor date YYYY-MM-DD (default: today+360d)")
     ap.add_argument("--step-days", type=int, default=30, help="Days to step backward per iteration")
-    ap.add_argument("--max-steps", type=int, default=9, help="Max iterations per city")
+    ap.add_argument("--max-steps", type=int, default=3, help="Max iterations per city (default: 3 = ~3 months)")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "ka_nearby_results.json"))
     ap.add_argument("--log", default=str(LOG_FILE))
     ap.add_argument("--hidden", action="store_true", help="Hide browser window off-screen")

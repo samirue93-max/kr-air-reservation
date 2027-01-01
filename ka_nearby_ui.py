@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 from playwright.async_api import async_playwright
@@ -65,7 +66,7 @@ class AbortScanError(RuntimeError):
 
 
 def log_line(msg: str, log_path: Path | None = None):
-    ts = datetime.now().strftime("%H:%M:%S")
+    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     line = f"[{ts}] {msg}"
     print(line, flush=True)
     if log_path:
@@ -76,16 +77,18 @@ def log_line(msg: str, log_path: Path | None = None):
 def send_kakao(room: str, text: str, log_path: Path | None = None) -> bool:
     """Send a multi-line message to an open KakaoTalk PC chat window via Win32 SendMessage/PostMessage."""
     if not room or not text:
+        log_line(f"[KAKAO] 생략 (room='{room}', text_len={len(text or '')})", log_path)
         return False
+    preview = text.splitlines()[0][:60]
     try:
         user32 = ctypes.windll.user32
         hwnd = user32.FindWindowW(None, room)
         if not hwnd:
-            log_line(f"[KAKAO] 창 없음: '{room}' (전송 생략)", log_path)
+            log_line(f"[KAKAO] 창 없음: '{room}' (전송 생략, msg='{preview}')", log_path)
             return False
         edit = user32.FindWindowExW(hwnd, 0, "RichEdit50W", None) or user32.FindWindowExW(hwnd, 0, "RICHEDIT50W", None)
         if not edit:
-            log_line(f"[KAKAO] 입력창 없음: '{room}' (전송 생략)", log_path)
+            log_line(f"[KAKAO] 입력창 없음: '{room}' hwnd={hwnd} (전송 생략)", log_path)
             return False
         msg = text.replace("\r\n", "\n").replace("\n", "\r\n")
         # EM_SETSEL + EM_REPLACESEL triggers EN_CHANGE so KakaoTalk enables the Send button (WM_SETTEXT does not)
@@ -96,10 +99,11 @@ def send_kakao(room: str, text: str, log_path: Path | None = None) -> bool:
         time.sleep(0.05)
         user32.PostMessageW(edit, 0x0101, 0x0D, 0)  # WM_KEYUP VK_RETURN
         time.sleep(0.3)
-        if user32.GetWindowTextLengthW(edit) != 0:
-            log_line(f"[KAKAO] '{room}' 입력창 미비움 (전송 미확인)", log_path)
+        rem_len = user32.GetWindowTextLengthW(edit)
+        if rem_len != 0:
+            log_line(f"[KAKAO] '{room}' 입력창 미비움 (remaining_len={rem_len}, hwnd={hwnd}, edit={edit})", log_path)
             return False
-        log_line(f"[KAKAO] '{room}' 전송 완료", log_path)
+        log_line(f"[KAKAO] '{room}' 전송 완료 (hwnd={hwnd}, msg='{preview}')", log_path)
         return True
     except Exception as e:
         log_line(f"[KAKAO] 전송 실패: {e}", log_path)
@@ -449,6 +453,7 @@ async def step3_prepare_tab(page, city: str, target: date):
         except Exception:
             if attempt == 1:
                 raise
+            log_line(f"[WARN] [{CITY_NAMES.get(city, city)}] 도착지 자동완성 1차 미표시, 재입력 시도", None)
             await page.wait_for_timeout(500)
     await opt.click()
     await page.wait_for_timeout(450)
@@ -485,25 +490,30 @@ def attach_matrix_capture(page) -> tuple[dict, object]:
     return captured, on_resp
 
 
-async def collect_matrix_result(page, captured: dict, city_label: str, step: int, expect_nav: bool) -> dict:
+async def collect_matrix_result(page, captured: dict, city_label: str, step: int, expect_nav: bool) -> tuple[dict, int]:
     """Wait for captured calendarFareMatrix result, abort immediately on /booking/search or HTTP != 200."""
+    t_wait = time.perf_counter()
     dep_btn = page.get_by_role("button", name=re.compile(r"출발일")).first
     for _ in range(100):  # up to 20s, polling every 200ms
         if "/booking/search" in page.url:
-            raise AbortScanError(f"[{city_label}] step={step} redirected to /booking/search (Akamai/empty block)")
+            raise AbortScanError(f"[{city_label}] step={step} redirected to /booking/search (url={page.url})")
         if captured.get("status") and captured["status"] != 200:
-            raise AbortScanError(f"[{city_label}] step={step} HTTP {captured['status']}")
+            snippet = str(captured.get("body", ""))[:180]
+            raise AbortScanError(f"[{city_label}] step={step} HTTP {captured['status']} body={snippet}")
         if captured.get("status") == 200:
             if not expect_nav or ("/booking/calendar-fare-bonus" in page.url and await dep_btn.is_visible()):
                 break
         await page.wait_for_timeout(200)
     else:
-        raise AbortScanError(f"[{city_label}] step={step} timed out waiting for calendar (url={page.url})")
+        raise AbortScanError(
+            f"[{city_label}] step={step} timed out waiting for calendar (status={captured.get('status')}, url={page.url})"
+        )
 
     parsed = parse_matrix_prestige(captured["body"])
     if parsed["total_days"] == 0:
-        raise AbortScanError(f"[{city_label}] step={step} empty calendar (0d)")
-    return parsed
+        snippet = str(captured.get("body", ""))[:180]
+        raise AbortScanError(f"[{city_label}] step={step} empty calendar (0d, body={snippet})")
+    return parsed, int((time.perf_counter() - t_wait) * 1000)
 
 
 async def run(args):
@@ -512,9 +522,16 @@ async def run(args):
     today = date.today()
     hidden = args.hidden
 
+    run_t0 = time.perf_counter()
     log_path = Path(args.log) if args.log else None
     if log_path:
         log_path.write_text("", encoding="utf-8")
+    log_line(
+        f"[START] {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} date={args.date} step=-{args.step_days}d "
+        f"max_steps={args.max_steps} wait_until='{args.wait_until}' cities={len(cities)} "
+        f"env=(id={'ok' if DEFAULT_ID else 'no'}, pax2={'ok' if EXTRA_PAX_NAME else 'no'}, kakao='{KAKAO_ROOM}')",
+        log_path,
+    )
 
     launch_opts = {
         "headless": False,
@@ -590,15 +607,19 @@ async def run(args):
                     # 3. 10개 도시 검색 클릭 직전까지 진행
                     log_line(f"[3/5] {len(tabs)}개 도시 검색 조건 입력 중 (출발일={start_date.isoformat()}, 2인)...", log_path)
                     for idx, item in enumerate(tabs, start=1):
+                        t_city = time.perf_counter()
                         await step3_prepare_tab(item["page"], item["city"], start_date)
-                        log_line(f"[3/5] ({idx}/{len(tabs)}) {item['label']} 검색 직전 세팅 완료", log_path)
+                        log_line(
+                            f"[3/5] ({idx}/{len(tabs)}) {item['label']} 세팅 완료 ({time.perf_counter() - t_city:.1f}s)",
+                            log_path,
+                        )
 
                     # 3.5. 대한항공 서버시간 대기 (기본 09:00:00 KST)
                     server_offset = 0.0
                     if args.wait_until:
                         server_offset = await wait_until_server_time(tabs[0]["page"], args.wait_until, log_path)
 
-                    def record_step(item: dict, step: int, cur: date, parsed: dict):
+                    def record_step(item: dict, step: int, cur: date, parsed: dict, wait_ms: int):
                         date_labels = [x["date"] for x in parsed["prestige_dates"]]
                         item["res"]["steps"].append({
                             "step": step,
@@ -611,7 +632,7 @@ async def run(args):
                         flag = f"YES {date_labels}" if parsed["has_prestige"] else "NO"
                         log_line(
                             f"[STEP {step}/{args.max_steps}][{item['label']}] anchor={cur.isoformat()} "
-                            f"range={parsed['range']} ({parsed['total_days']}d) prestige={flag}",
+                            f"range={parsed['range']} ({parsed['total_days']}d) wait={wait_ms}ms prestige={flag}",
                             log_path,
                         )
                         if parsed["has_prestige"]:
@@ -635,6 +656,7 @@ async def run(args):
                     first_click_time = ""
                     try:
                         # 4. 탭 10개 순회하며 1회차 검색 연속 클릭
+                        t_sweep = time.perf_counter()
                         log_line(f"[4/5] 탭 {len(tabs)}개 순회 1회차 검색 연속 클릭 시작", log_path)
                         for idx, item in enumerate(tabs):
                             page = item["page"]
@@ -647,6 +669,10 @@ async def run(args):
                                 ).strftime("%H:%M:%S.%f")[:-3]
                             await page.get_by_role("button", name="항공편 검색").first.click()
                             await page.wait_for_timeout(50)
+                        log_line(
+                            f"[4/5] 10개 탭 1회차 클릭 완료 (첫 클릭 서버시각={first_click_time}, 소요={int((time.perf_counter()-t_sweep)*1000)}ms)",
+                            log_path,
+                        )
 
                         # 5. 단일 루프: 직전 결과 수집 + 미발견 시 즉시 다음 달(-step_days) 검색 클릭
                         log_line(
@@ -665,14 +691,14 @@ async def run(args):
                                 await page.bring_to_front()
                                 captured, handler = item["captured"], item["handler"]
                                 try:
-                                    parsed = await collect_matrix_result(
+                                    parsed, wait_ms = await collect_matrix_result(
                                         page, captured, item["label"], step=step_idx, expect_nav=(step_idx == 1)
                                     )
                                 finally:
                                     page.remove_listener("response", handler)
                                     item["captured"], item["handler"] = None, None
 
-                                record_step(item, step_idx, cur, parsed)
+                                record_step(item, step_idx, cur, parsed, wait_ms)
 
                                 if not item["done"] and next_cur is not None:
                                     if "/booking/search" in page.url:
@@ -691,6 +717,8 @@ async def run(args):
                         later_msg = format_later_hits_report(tabs)
                         if later_msg:
                             send_kakao(KAKAO_ROOM, later_msg, log_path)
+                        else:
+                            log_line("[5/5] 2~3회차 추가 프레스티지 없음 (2차 카톡 생략)", log_path)
                     finally:
                         for item in tabs:
                             if item["handler"] is not None:
@@ -707,13 +735,14 @@ async def run(args):
         except Exception as e:
             out_data["aborted"] = True
             out_data["abort_reason"] = f"error: {e}"
-            log_line(f"[ABORT] error={e}", log_path)
+            log_line(f"[ABORT] error={e}\n{traceback.format_exc()}", log_path)
             save_results()
             send_kakao(KAKAO_ROOM, f"[대한항공 조회 중단]\n사유: {e}", log_path)
 
     save_results()
     if args.out:
         log_line(f"[SAVED] {args.out}", log_path)
+    log_line(f"[DONE] total={time.perf_counter() - run_t0:.1f}s aborted={out_data['aborted']}", log_path)
 
 
 def self_check():

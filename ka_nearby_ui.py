@@ -1,11 +1,13 @@
 """Korean Air 2-passenger mileage prestige scanner (10-tab sequential UI round-robin)."""
 import argparse
 import asyncio
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from playwright.async_api import async_playwright
@@ -53,6 +55,7 @@ CITY_NAMES = {
 EXTRA_PAX_NAME = f"{os.environ.get('KA_LAST_2', '')} {os.environ.get('KA_FIRST_2', '')}".strip()
 DOW_KO = ["월", "화", "수", "목", "금", "토", "일"]
 MONTH_RE = re.compile(r"(\d{4})년\s*(\d{1,2})월")
+KST = timezone(timedelta(hours=9))
 
 
 class AbortScanError(RuntimeError):
@@ -121,6 +124,83 @@ async def check_signed_in(page) -> bool:
             return Boolean(j.signinStatus);
         }} catch {{ return false; }}
     }}"""))
+
+
+def parse_hms(hms: str) -> tuple[int, int, int]:
+    parts = [int(x) for x in hms.strip().split(":")]
+    if len(parts) == 2:
+        return parts[0], parts[1], 0
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    raise ValueError(f"Invalid HH:MM[:SS]: {hms}")
+
+
+async def get_ka_server_utc(page) -> tuple[float, float]:
+    """Fetch Korean Air HTTP Date header via same-origin request and return (server_utc, local_mid_utc)."""
+    t0 = time.time()
+    date_hdr = await page.evaluate(f"""async () => {{
+        const r = await fetch('{LOGIN_CHECK_API}?_t=' + Date.now(), {{
+            credentials: 'include', cache: 'no-store', headers: {{ Accept: 'application/json' }}
+        }});
+        return r.headers.get('date') || '';
+    }}""")
+    t1 = time.time()
+    if not date_hdr:
+        raise AbortScanError("Korean Air response missing Date header")
+    return parsedate_to_datetime(date_hdr).timestamp(), (t0 + t1) / 2.0
+
+
+async def sync_server_offset(page) -> float:
+    """Measure (server_utc - local_utc) aligned to the 1s rollover of Korean Air Date header."""
+    s0, l0 = await get_ka_server_utc(page)
+    for _ in range(15):
+        await asyncio.sleep(0.1)
+        s1, l1 = await get_ka_server_utc(page)
+        if s1 > s0:
+            return s1 - l1
+    return s0 - l0
+
+
+async def wait_until_server_time(page, target_hms: str, log_path: Path | None):
+    """Wait until Korean Air server KST reaches target_hms (e.g. 09:00:00). Runs immediately if already past today."""
+    hh, mm, ss = parse_hms(target_hms)
+    offset = await sync_server_offset(page)
+    server_now = datetime.fromtimestamp(time.time() + offset, tz=KST)
+    target_dt = server_now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+    rem = target_dt.timestamp() - (time.time() + offset)
+
+    if rem <= 0:
+        log_line(
+            f"[3.5/5] 대한항공 서버시간 {server_now.strftime('%H:%M:%S')} (offset={offset:+.2f}s) "
+            f"이미 {target_hms} 경과, 즉시 검색 시작",
+            log_path,
+        )
+        return
+
+    log_line(
+        f"[3.5/5] 대한항공 서버시간 {server_now.strftime('%H:%M:%S')} (offset={offset:+.2f}s), "
+        f"{target_hms} KST까지 {rem:.1f}초 대기",
+        log_path,
+    )
+    if rem > 1200:
+        log_line("[WARN] 대기 20분 초과: 08:55~08:57 실행 권장 (세션 만료 위험)", log_path)
+
+    target_ts = target_dt.timestamp()
+    while True:
+        rem = target_ts - (time.time() + offset)
+        if rem <= 12.0:
+            break
+        await asyncio.sleep(min(30.0, rem - 10.0))
+
+    # Final precision sync ~10s before target (also keeps session warm)
+    offset = await sync_server_offset(page)
+    rem = target_ts - (time.time() + offset)
+    if rem > 0:
+        log_line(f"[3.5/5] 최종 동기화 완료 (offset={offset:+.2f}s), {rem:.2f}초 후 발사", log_path)
+        await asyncio.sleep(rem)
+
+    fired_kst = datetime.fromtimestamp(time.time() + offset, tz=KST)
+    log_line(f"[3.5/5] 대한항공 서버시간 {fired_kst.strftime('%H:%M:%S.%f')[:-3]} KST 도달, 검색 시작", log_path)
 
 
 async def setup_viewport(ctx, page, hidden: bool):
@@ -411,6 +491,10 @@ async def run(args):
                         await step3_prepare_tab(item["page"], item["city"], start_date)
                         log_line(f"[3/5] ({idx}/{len(tabs)}) {item['label']} 검색 직전 세팅 완료", log_path)
 
+                    # 3.5. 대한항공 서버시간 대기 (기본 09:00:00 KST)
+                    if args.wait_until:
+                        await wait_until_server_time(tabs[0]["page"], args.wait_until, log_path)
+
                     def record_step(item: dict, step: int, cur: date, parsed: dict):
                         date_labels = [x["date"] for x in parsed["prestige_dates"]]
                         item["res"]["steps"].append({
@@ -535,6 +619,8 @@ def self_check():
     assert res["has_prestige"] and len(res["prestige_dates"]) == 1, res
     assert res["prestige_dates"][0]["date"] == "2027-02-26 (금)" and res["prestige_dates"][0]["mileage"] == "125000", res
     assert MONTH_RE.search("2027년\u00a0\u00a012월").groups() == ("2027", "12")
+    assert parse_hms("09:00") == (9, 0, 0) and parse_hms("09:00:00") == (9, 0, 0)
+    assert parsedate_to_datetime("Fri, 01 Jan 2027 00:00:00 GMT").astimezone(KST).hour == 9
     print("self_check OK")
 
 
@@ -544,6 +630,7 @@ if __name__ == "__main__":
     ap.add_argument("--date", default=default_target_date(360), help="Start anchor date YYYY-MM-DD (default: today+360d)")
     ap.add_argument("--step-days", type=int, default=30, help="Days to step backward per iteration")
     ap.add_argument("--max-steps", type=int, default=3, help="Max iterations per city (default: 3 = ~3 months)")
+    ap.add_argument("--wait-until", default="09:00:00", help="Wait for KA server KST HH:MM[:SS] before Step 4 (empty to skip)")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "ka_nearby_results.json"))
     ap.add_argument("--log", default=str(LOG_FILE))
     ap.add_argument("--hidden", action="store_true", help="Hide browser window off-screen")

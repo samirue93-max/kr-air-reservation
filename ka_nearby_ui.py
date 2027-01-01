@@ -106,7 +106,7 @@ def send_kakao(room: str, text: str, log_path: Path | None = None) -> bool:
         return False
 
 
-def format_step1_report(tabs: list[dict], start_date: date) -> str:
+def format_step1_report(tabs: list[dict], start_date: date, first_click_time: str) -> str:
     step1_range = ""
     hits = []
     for item in tabs:
@@ -116,7 +116,7 @@ def format_step1_report(tabs: list[dict], start_date: date) -> str:
         if res["has_prestige"] and res["found_at_step"] == 1:
             dates = ", ".join(x["date"] for x in res["prestige_dates"])
             hits.append(f"- {item['label']}: {dates}")
-    header = f"[대한항공 1회차 결과] {step1_range or start_date.isoformat()} ({len(tabs)}개 도시, 2인)"
+    header = f"[{first_click_time}] {step1_range or start_date.isoformat()} ({len(tabs)}개 도시, 2인)"
     if hits:
         return "\n".join([header, "프레스티지 예약 가능:"] + hits)
     return f"{header}\n전 도시 프레스티지석 없음"
@@ -255,8 +255,8 @@ async def sync_server_offset(page, rounds: int = 3) -> tuple[float, float]:
     return refine_offset_bounds(samples)
 
 
-async def wait_until_server_time(page, target_hms: str, log_path: Path | None):
-    """Wait until Korean Air server KST reaches target_hms (e.g. 09:00:00). Runs immediately if already past today."""
+async def wait_until_server_time(page, target_hms: str, log_path: Path | None) -> float:
+    """Wait until Korean Air server KST reaches target_hms (e.g. 09:00:00). Returns (server_utc - local_utc) offset."""
     hh, mm, ss = parse_hms(target_hms)
     offset, err_s = await sync_server_offset(page, rounds=2)
     server_now = datetime.fromtimestamp(time.time() + offset, tz=KST)
@@ -269,7 +269,7 @@ async def wait_until_server_time(page, target_hms: str, log_path: Path | None):
             f"이미 {target_hms} 경과, 즉시 검색 시작",
             log_path,
         )
-        return
+        return offset
 
     log_line(
         f"[3.5/5] 대한항공 서버시간 {server_now.strftime('%H:%M:%S')} (offset={offset:+.3f}s ±{err_s*1000:.0f}ms), "
@@ -302,6 +302,7 @@ async def wait_until_server_time(page, target_hms: str, log_path: Path | None):
 
     fired_kst = datetime.fromtimestamp(time.time() + offset, tz=KST)
     log_line(f"[3.5/5] 대한항공 서버시간 {fired_kst.strftime('%H:%M:%S.%f')[:-3]} KST 도달, 검색 시작", log_path)
+    return offset
 
 
 async def setup_viewport(ctx, page, hidden: bool):
@@ -593,8 +594,9 @@ async def run(args):
                         log_line(f"[3/5] ({idx}/{len(tabs)}) {item['label']} 검색 직전 세팅 완료", log_path)
 
                     # 3.5. 대한항공 서버시간 대기 (기본 09:00:00 KST)
+                    server_offset = 0.0
                     if args.wait_until:
-                        await wait_until_server_time(tabs[0]["page"], args.wait_until, log_path)
+                        server_offset = await wait_until_server_time(tabs[0]["page"], args.wait_until, log_path)
 
                     def record_step(item: dict, step: int, cur: date, parsed: dict):
                         date_labels = [x["date"] for x in parsed["prestige_dates"]]
@@ -630,14 +632,19 @@ async def run(args):
                         anchors.append(nxt)
                     total_steps = len(anchors)
 
+                    first_click_time = ""
                     try:
                         # 4. 탭 10개 순회하며 1회차 검색 연속 클릭
                         log_line(f"[4/5] 탭 {len(tabs)}개 순회 1회차 검색 연속 클릭 시작", log_path)
-                        for item in tabs:
+                        for idx, item in enumerate(tabs):
                             page = item["page"]
                             await page.bring_to_front()
                             captured, handler = attach_matrix_capture(page)
                             item["captured"], item["handler"] = captured, handler
+                            if idx == 0:
+                                first_click_time = datetime.fromtimestamp(
+                                    time.time() + server_offset, tz=KST
+                                ).strftime("%H:%M:%S.%f")[:-3]
                             await page.get_by_role("button", name="항공편 검색").first.click()
                             await page.wait_for_timeout(50)
 
@@ -679,7 +686,7 @@ async def run(args):
                                     await page.wait_for_timeout(50)
 
                             if step_idx == 1:
-                                send_kakao(KAKAO_ROOM, format_step1_report(tabs, start_date), log_path)
+                                send_kakao(KAKAO_ROOM, format_step1_report(tabs, start_date, first_click_time), log_path)
 
                         later_msg = format_later_hits_report(tabs)
                         if later_msg:
@@ -738,7 +745,8 @@ def self_check():
         {"label": "프랑크푸르트", "res": {"has_prestige": False, "found_at_step": None, "prestige_dates": [], "steps": [{"range": "2027-11-27 ~ 2027-12-27"}]}},
         {"label": "로마", "res": {"has_prestige": True, "found_at_step": 2, "prestige_dates": [{"date": "2027-11-15 (월)"}], "steps": [{"range": "2027-11-27 ~ 2027-12-27"}]}},
     ]
-    assert "전 도시 프레스티지석 없음" in format_step1_report(mock_tabs, date(2027, 12, 27))
+    step1_msg = format_step1_report(mock_tabs, date(2027, 12, 27), "09:00:00.015")
+    assert step1_msg.startswith("[09:00:00.015] ") and "전 도시 프레스티지석 없음" in step1_msg
     assert "로마 (2회차): 2027-11-15 (월)" in format_later_hits_report(mock_tabs)
     print("self_check OK")
 

@@ -135,8 +135,8 @@ def parse_hms(hms: str) -> tuple[int, int, int]:
     raise ValueError(f"Invalid HH:MM[:SS]: {hms}")
 
 
-async def get_ka_server_utc(page) -> tuple[float, float]:
-    """Fetch Korean Air HTTP Date header via same-origin request and return (server_utc, local_mid_utc)."""
+async def get_ka_server_utc(page) -> tuple[float, float, float]:
+    """Fetch Korean Air HTTP Date header via same-origin request and return (server_sec, t0, t1)."""
     t0 = time.time()
     date_hdr = await page.evaluate(f"""async () => {{
         const r = await fetch('{LOGIN_CHECK_API}?_t=' + Date.now(), {{
@@ -147,38 +147,69 @@ async def get_ka_server_utc(page) -> tuple[float, float]:
     t1 = time.time()
     if not date_hdr:
         raise AbortScanError("Korean Air response missing Date header")
-    return parsedate_to_datetime(date_hdr).timestamp(), (t0 + t1) / 2.0
+    return parsedate_to_datetime(date_hdr).timestamp(), t0, t1
 
 
-async def sync_server_offset(page) -> float:
-    """Measure (server_utc - local_utc) aligned to the 1s rollover of Korean Air Date header."""
-    s0, l0 = await get_ka_server_utc(page)
-    for _ in range(15):
-        await asyncio.sleep(0.1)
-        s1, l1 = await get_ka_server_utc(page)
-        if s1 > s0:
-            return s1 - l1
-    return s0 - l0
+def refine_offset_bounds(samples: list[tuple[float, float, float]]) -> tuple[float, float]:
+    """Intersect [server_sec - t1, server_sec + 1 - t0] bounds across probes; return (offset, half_width_s)."""
+    lo = max(s - t1 for s, _, t1 in samples)
+    hi = min((s + 1.0) - t0 for s, t0, _ in samples)
+    return (lo + hi) / 2.0, max(0.0, (hi - lo) / 2.0)
+
+
+async def sync_server_offset(page, rounds: int = 3) -> tuple[float, float]:
+    """Measure (server_utc - local_utc) and +-uncertainty(s) using rollover-targeted 20ms probes."""
+    samples: list[tuple[float, float, float]] = []
+
+    # Round 1 (coarse 120ms): locate the 1-second rollover phase
+    s0, t0, t1 = await get_ka_server_utc(page)
+    samples.append((s0, t0, t1))
+    last_s = s0
+    for _ in range(12):
+        await asyncio.sleep(0.12)
+        s, a, b = await get_ka_server_utc(page)
+        samples.append((s, a, b))
+        if s > last_s:
+            last_s = s
+            break
+
+    # Rounds 2..rounds (fine 20ms): probe only the ~140ms window around the predicted rollover
+    for _ in range(max(0, rounds - 1)):
+        est_offset, _ = refine_offset_bounds(samples)
+        next_sec = last_s + 1.0
+        wake_local = next_sec - est_offset - 0.12
+        sleep_s = wake_local - time.time()
+        if sleep_s > 0:
+            await asyncio.sleep(sleep_s)
+        for _ in range(15):
+            s, a, b = await get_ka_server_utc(page)
+            samples.append((s, a, b))
+            if s >= next_sec:
+                last_s = s
+                break
+            await asyncio.sleep(0.02)
+
+    return refine_offset_bounds(samples)
 
 
 async def wait_until_server_time(page, target_hms: str, log_path: Path | None):
     """Wait until Korean Air server KST reaches target_hms (e.g. 09:00:00). Runs immediately if already past today."""
     hh, mm, ss = parse_hms(target_hms)
-    offset = await sync_server_offset(page)
+    offset, err_s = await sync_server_offset(page, rounds=2)
     server_now = datetime.fromtimestamp(time.time() + offset, tz=KST)
     target_dt = server_now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
     rem = target_dt.timestamp() - (time.time() + offset)
 
     if rem <= 0:
         log_line(
-            f"[3.5/5] 대한항공 서버시간 {server_now.strftime('%H:%M:%S')} (offset={offset:+.2f}s) "
+            f"[3.5/5] 대한항공 서버시간 {server_now.strftime('%H:%M:%S')} (offset={offset:+.3f}s ±{err_s*1000:.0f}ms) "
             f"이미 {target_hms} 경과, 즉시 검색 시작",
             log_path,
         )
         return
 
     log_line(
-        f"[3.5/5] 대한항공 서버시간 {server_now.strftime('%H:%M:%S')} (offset={offset:+.2f}s), "
+        f"[3.5/5] 대한항공 서버시간 {server_now.strftime('%H:%M:%S')} (offset={offset:+.3f}s ±{err_s*1000:.0f}ms), "
         f"{target_hms} KST까지 {rem:.1f}초 대기",
         log_path,
     )
@@ -192,12 +223,19 @@ async def wait_until_server_time(page, target_hms: str, log_path: Path | None):
             break
         await asyncio.sleep(min(30.0, rem - 10.0))
 
-    # Final precision sync ~10s before target (also keeps session warm)
-    offset = await sync_server_offset(page)
+    # Final 3-round precision sync ~10s before target (also keeps session warm)
+    offset, err_s = await sync_server_offset(page, rounds=3)
     rem = target_ts - (time.time() + offset)
     if rem > 0:
-        log_line(f"[3.5/5] 최종 동기화 완료 (offset={offset:+.2f}s), {rem:.2f}초 후 발사", log_path)
-        await asyncio.sleep(rem)
+        mono_target = time.perf_counter() + rem
+        log_line(
+            f"[3.5/5] 최종 동기화 완료 (offset={offset:+.3f}s ±{err_s*1000:.0f}ms), {rem:.3f}초 후 발사",
+            log_path,
+        )
+        if rem > 0.06:
+            await asyncio.sleep(rem - 0.05)
+        while time.perf_counter() < mono_target:
+            pass
 
     fired_kst = datetime.fromtimestamp(time.time() + offset, tz=KST)
     log_line(f"[3.5/5] 대한항공 서버시간 {fired_kst.strftime('%H:%M:%S.%f')[:-3]} KST 도달, 검색 시작", log_path)
@@ -621,6 +659,9 @@ def self_check():
     assert MONTH_RE.search("2027년\u00a0\u00a012월").groups() == ("2027", "12")
     assert parse_hms("09:00") == (9, 0, 0) and parse_hms("09:00:00") == (9, 0, 0)
     assert parsedate_to_datetime("Fri, 01 Jan 2027 00:00:00 GMT").astimezone(KST).hour == 9
+    # True offset = +0.500s: probe just before rollover (t=[100.47, 100.49], s=100) and after (t=[100.51, 100.53], s=101)
+    off, err = refine_offset_bounds([(100.0, 100.47, 100.49), (101.0, 100.51, 100.53)])
+    assert abs(off - 0.50) < 0.001 and err <= 0.031, (off, err)
     print("self_check OK")
 
 

@@ -1,6 +1,7 @@
 """Korean Air 2-passenger mileage prestige scanner (10-tab sequential UI round-robin)."""
 import argparse
 import asyncio
+import ctypes
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -53,6 +54,7 @@ CITY_NAMES = {
     "YYZ": "토론토",
 }
 EXTRA_PAX_NAME = f"{os.environ.get('KA_LAST_2', '')} {os.environ.get('KA_FIRST_2', '')}".strip()
+KAKAO_ROOM = os.environ.get("KA_KAKAO_ROOM", "").strip()
 DOW_KO = ["월", "화", "수", "목", "금", "토", "일"]
 MONTH_RE = re.compile(r"(\d{4})년\s*(\d{1,2})월")
 KST = timezone(timedelta(hours=9))
@@ -69,6 +71,61 @@ def log_line(msg: str, log_path: Path | None = None):
     if log_path:
         with log_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
+
+
+def send_kakao(room: str, text: str, log_path: Path | None = None) -> bool:
+    """Send a multi-line message to an open KakaoTalk PC chat window via Win32 SendMessage/PostMessage."""
+    if not room or not text:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, room)
+        if not hwnd:
+            log_line(f"[KAKAO] 창 없음: '{room}' (전송 생략)", log_path)
+            return False
+        edit = user32.FindWindowExW(hwnd, 0, "RichEdit50W", None) or user32.FindWindowExW(hwnd, 0, "RICHEDIT50W", None)
+        if not edit:
+            log_line(f"[KAKAO] 입력창 없음: '{room}' (전송 생략)", log_path)
+            return False
+        msg = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        user32.SendMessageW(edit, 0x000C, 0, msg)  # WM_SETTEXT
+        time.sleep(0.05)
+        user32.PostMessageW(edit, 0x0100, 0x0D, 0)  # WM_KEYDOWN VK_RETURN
+        time.sleep(0.05)
+        user32.PostMessageW(edit, 0x0101, 0x0D, 0)  # WM_KEYUP VK_RETURN
+        log_line(f"[KAKAO] '{room}' 전송 완료", log_path)
+        return True
+    except Exception as e:
+        log_line(f"[KAKAO] 전송 실패: {e}", log_path)
+        return False
+
+
+def format_step1_report(tabs: list[dict], start_date: date) -> str:
+    step1_range = ""
+    hits = []
+    for item in tabs:
+        res = item["res"]
+        if not step1_range and res["steps"]:
+            step1_range = res["steps"][0].get("range", "")
+        if res["has_prestige"] and res["found_at_step"] == 1:
+            dates = ", ".join(x["date"] for x in res["prestige_dates"])
+            hits.append(f"- {item['label']}: {dates}")
+    header = f"[대한항공 1회차 결과] {step1_range or start_date.isoformat()} ({len(tabs)}개 도시, 2인)"
+    if hits:
+        return "\n".join([header, "프레스티지 예약 가능:"] + hits)
+    return f"{header}\n전 도시 프레스티지석 없음"
+
+
+def format_later_hits_report(tabs: list[dict]) -> str:
+    hits = []
+    for item in tabs:
+        res = item["res"]
+        if res["has_prestige"] and (res["found_at_step"] or 0) >= 2:
+            dates = ", ".join(x["date"] for x in res["prestige_dates"])
+            hits.append(f"- {item['label']} ({res['found_at_step']}회차): {dates}")
+    if not hits:
+        return ""
+    return "\n".join(["[대한항공 추가 조회 프레스티지 발견]"] + hits)
 
 
 def default_target_date(days_ahead: int = 360) -> str:
@@ -614,6 +671,13 @@ async def run(args):
                                     item["captured"], item["handler"] = captured2, handler2
                                     await page.get_by_role("button", name="항공편 검색").first.click()
                                     await page.wait_for_timeout(50)
+
+                            if step_idx == 1:
+                                send_kakao(KAKAO_ROOM, format_step1_report(tabs, start_date), log_path)
+
+                        later_msg = format_later_hits_report(tabs)
+                        if later_msg:
+                            send_kakao(KAKAO_ROOM, later_msg, log_path)
                     finally:
                         for item in tabs:
                             if item["handler"] is not None:
@@ -626,11 +690,13 @@ async def run(args):
             out_data["abort_reason"] = str(ae)
             log_line(f"[ABORT] {ae}", log_path)
             save_results()
+            send_kakao(KAKAO_ROOM, f"[대한항공 조회 중단]\n사유: {ae}", log_path)
         except Exception as e:
             out_data["aborted"] = True
             out_data["abort_reason"] = f"error: {e}"
             log_line(f"[ABORT] error={e}", log_path)
             save_results()
+            send_kakao(KAKAO_ROOM, f"[대한항공 조회 중단]\n사유: {e}", log_path)
 
     save_results()
     if args.out:
@@ -662,6 +728,12 @@ def self_check():
     # True offset = +0.500s: probe just before rollover (t=[100.47, 100.49], s=100) and after (t=[100.51, 100.53], s=101)
     off, err = refine_offset_bounds([(100.0, 100.47, 100.49), (101.0, 100.51, 100.53)])
     assert abs(off - 0.50) < 0.001 and err <= 0.031, (off, err)
+    mock_tabs = [
+        {"label": "프랑크푸르트", "res": {"has_prestige": False, "found_at_step": None, "prestige_dates": [], "steps": [{"range": "2027-11-27 ~ 2027-12-27"}]}},
+        {"label": "로마", "res": {"has_prestige": True, "found_at_step": 2, "prestige_dates": [{"date": "2027-11-15 (월)"}], "steps": [{"range": "2027-11-27 ~ 2027-12-27"}]}},
+    ]
+    assert "전 도시 프레스티지석 없음" in format_step1_report(mock_tabs, date(2027, 12, 27))
+    assert "로마 (2회차): 2027-11-15 (월)" in format_later_hits_report(mock_tabs)
     print("self_check OK")
 
 

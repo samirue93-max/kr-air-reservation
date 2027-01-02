@@ -138,7 +138,7 @@ def format_later_hits_report(tabs: list[dict]) -> str:
     return "\n".join(["[대한항공 추가 조회 프레스티지 발견]"] + hits)
 
 
-def default_target_date(days_ahead: int = 360) -> str:
+def default_target_date(days_ahead: int = 359) -> str:
     return (date.today() + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
 
 
@@ -783,7 +783,7 @@ def self_check():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--cities", default=DEFAULT_CITIES, help="Comma-separated airport codes")
-    ap.add_argument("--date", default=default_target_date(360), help="Start anchor date YYYY-MM-DD (default: today+360d)")
+    ap.add_argument("--date", default=default_target_date(359), help="Start anchor date YYYY-MM-DD (default: today+359d so clickable before 09:00)")
     ap.add_argument("--step-days", type=int, default=30, help="Days to step backward per iteration")
     ap.add_argument("--max-steps", type=int, default=3, help="Max iterations per city (default: 3 = ~3 months)")
     ap.add_argument("--wait-until", default="09:00:00", help="Wait for KA server KST HH:MM[:SS] before Step 4 (empty to skip)")
